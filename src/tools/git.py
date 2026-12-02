@@ -11,11 +11,21 @@ try:
         run_command,
         load_cas_credentials,
     )
+    from autopatch.tools.retry import (
+        GITEA_TIMEOUT,
+        gitea_session,
+        retry_git_command,
+    )
 except ImportError:
     from tools.logger import logger
     from tools.tools import (
         run_command,
         load_cas_credentials,
+    )
+    from tools.retry import (
+        GITEA_TIMEOUT,
+        gitea_session,
+        retry_git_command,
     )
 
 ALLOW_NOTARIZATION = os.getenv("ALLOW_NOTARIZATION", "true").lower() == "true"
@@ -72,23 +82,40 @@ class GitRepository:
         if clone and not local_repo:
             self.__clone()
 
-    def __clone(self):
-        logger.info(f"Cloning repository {self.url}")
+    def __remove_clone(self):
         if Path(self.name).exists():
             shutil.rmtree(self.name)
-        run_command(["git", "clone", self.url])
+
+    def __clone(self):
+        logger.info(f"Cloning repository {self.url}")
+        self.__remove_clone()
+        # A failed attempt may leave a partial clone behind, and git refuses
+        # to clone into a non-empty directory, so remove it before a retry.
+        retry_git_command(
+            lambda: run_command(["git", "clone", self.url]),
+            f"git clone {self.url}",
+            before_retry=self.__remove_clone,
+        )
 
     def run_in_repo(self, *command, shell=False):
         with DirectoryManager(self.name):
             run_command(list(command), shell=shell)
 
+    def run_network_command_in_repo(self, *command):
+        """Run a git command that talks to the remote, retrying network errors."""
+        with DirectoryManager(self.name):
+            retry_git_command(
+                lambda: run_command(list(command)),
+                f"{' '.join(command)} in {self.name}",
+            )
+
     def pull(self):
         logger.info(f"Pulling repository {self.url}")
-        self.run_in_repo("git", "pull")
+        self.run_network_command_in_repo("git", "pull")
 
     def pull_branch(self, branch: str):
         logger.info(f"Pulling repository {self.url} branch {branch}")
-        self.run_in_repo("git", "pull", "origin", branch)
+        self.run_network_command_in_repo("git", "pull", "origin", branch)
 
     def create_tag(self, tag: str, prefix: str = ""):
         logger.info(f"Creating tag {prefix}{tag}")
@@ -96,14 +123,16 @@ class GitRepository:
 
     def push_tags(self):
         logger.info(f"Pushing tag new tags to {self.name}")
-        self.run_in_repo("git", "push", "--tags")
+        self.run_network_command_in_repo("git", "push", "--tags")
 
     def push(self, branch: str, force: bool = False):
         logger.info(f"Pushing to repository {self.url}")
         command = ["git", "push", "origin", branch]
         if force:
             command.append("-f")
-        self.run_in_repo(*command)
+        # Retrying a push is safe: refs that already reached the remote are
+        # reported as up to date on the next attempt.
+        self.run_network_command_in_repo(*command)
         self.push_tags()
 
     def commit(self, message: list, name: str, email: str) -> bool:
@@ -303,10 +332,11 @@ class GitAlmaLinux:
         all_results = []
         page = 1
 
-        with requests.Session() as session:
+        # Retries timeouts and 429/502/503/504 answers; see tools.retry.
+        with gitea_session() as session:
             while True:
                 full_url = f"{url}?page={page}&limit=30"
-                response = session.get(full_url, timeout=10)
+                response = session.get(full_url, timeout=GITEA_TIMEOUT)
 
                 if response.status_code != 200:
                     logger.error(f"Failed to get data from {full_url} with status code {response.status_code}:\n{response.text}")

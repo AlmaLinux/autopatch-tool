@@ -648,11 +648,18 @@ class TestNormalizeAnalysis:
         assert _normalize_analysis(text) == text
 
 
+def _mock_post(mocker):
+    """Mock the POST of the retrying Gitea session used for PR creation."""
+    session = mocker.patch("src.agent_orchestrator.gitea_session").return_value
+    session.__enter__.return_value = session
+    return session.post
+
+
 class TestCreatePullRequest:
 
     def test_creates_pr_on_success(self, mocker, monkeypatch):
         monkeypatch.setenv("GITEA_TOKEN", "test-token-123")
-        mock_post = mocker.patch("src.agent_orchestrator.requests.post")
+        mock_post = _mock_post(mocker)
         mock_post.return_value.status_code = 201
         mock_post.return_value.json.return_value = {
             "html_url": "https://git.almalinux.org/autopatch/httpd/pulls/42",
@@ -673,7 +680,7 @@ class TestCreatePullRequest:
 
     def test_body_includes_analysis_and_error(self, mocker, monkeypatch):
         monkeypatch.setenv("GITEA_TOKEN", "tok")
-        mock_post = mocker.patch("src.agent_orchestrator.requests.post")
+        mock_post = _mock_post(mocker)
         mock_post.return_value.status_code = 201
         mock_post.return_value.json.return_value = {"html_url": "http://x"}
 
@@ -698,7 +705,7 @@ class TestCreatePullRequest:
 
     def test_returns_none_on_api_error(self, mocker, monkeypatch):
         monkeypatch.setenv("GITEA_TOKEN", "test-token")
-        mock_post = mocker.patch("src.agent_orchestrator.requests.post")
+        mock_post = _mock_post(mocker)
         mock_post.return_value.status_code = 422
         mock_post.return_value.text = "branch already exists"
 
@@ -710,19 +717,27 @@ class TestCreatePullRequest:
     def test_returns_none_on_network_error(self, mocker, monkeypatch):
         monkeypatch.setenv("GITEA_TOKEN", "test-token")
         import requests as req
-        mocker.patch(
-            "src.agent_orchestrator.requests.post",
-            side_effect=req.ConnectionError("timeout"),
-        )
+        _mock_post(mocker).side_effect = req.ConnectionError("timeout")
 
         result = _create_pull_request(
             "httpd", "agent-fix/a9-123", "a9", {"summary": "fix"},
         )
         assert result is None
 
+    def test_uses_post_retry_policy(self, mocker, monkeypatch):
+        monkeypatch.setenv("GITEA_TOKEN", "tok")
+        mock_post = _mock_post(mocker)
+        mock_post.return_value.status_code = 201
+        mock_post.return_value.json.return_value = {"html_url": "http://x"}
+
+        _create_pull_request("pkg", "branch", "a9", {"summary": "fix"})
+
+        from src.agent_orchestrator import gitea_session
+        gitea_session.assert_called_once_with(post=True)
+
     def test_sends_auth_header(self, mocker, monkeypatch):
         monkeypatch.setenv("GITEA_TOKEN", "my-secret-token")
-        mock_post = mocker.patch("src.agent_orchestrator.requests.post")
+        mock_post = _mock_post(mocker)
         mock_post.return_value.status_code = 201
         mock_post.return_value.json.return_value = {"html_url": "http://x"}
 

@@ -32,6 +32,8 @@ A tool to automatically patch upstream content for use downstream
 # git
 %{python3_sitelib}/%{name}/tools/git.py
 %{python3_sitelib}/%{name}/tools/__pycache__/git.cpython*.pyc
+%{python3_sitelib}/%{name}/tools/retry.py
+%{python3_sitelib}/%{name}/tools/__pycache__/retry.cpython*.pyc
 %{python3_sitelib}/%{name}/debranding.py
 %{python3_sitelib}/%{name}/__pycache__/debranding.cpython*.pyc
 %{python3_sitelib}/package_patching.py

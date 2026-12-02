@@ -59,6 +59,11 @@ DEFAULT_TOKEN_FILE = "/etc/sysconfig/almalinux-autopatch-claude"
 try:
     from autopatch.tools.logger import logger
     from autopatch.tools.tools import run_command
+    from autopatch.tools.retry import (
+        GITEA_TIMEOUT,
+        gitea_session,
+        retry_git_command,
+    )
     from autopatch.tools.branch import (
         resolve_config_branch,
         strip_beta,
@@ -75,6 +80,21 @@ except ImportError:
         from tools.tools import run_command
     except ImportError:
         run_command = None
+    try:
+        from tools.retry import (
+            GITEA_TIMEOUT,
+            gitea_session,
+            retry_git_command,
+        )
+    except ImportError:
+        # Without the retry helpers: one attempt, as before they existed.
+        GITEA_TIMEOUT = 30
+
+        def gitea_session(post: bool = False) -> requests.Session:
+            return requests.Session()
+
+        def retry_git_command(run, *args, **kwargs):
+            return run()
     try:
         from tools.branch import (
             resolve_config_branch,
@@ -144,10 +164,15 @@ def _clone_repos(work_dir: str, package: str) -> bool:
         dest = os.path.join(work_dir, ns, package)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         url = f"git@git.almalinux.org:{ns}/{package}.git"
-        result = run_command(
-            ["git", "clone", url, dest],
-            raise_on_failure=False,
-            timeout=CLONE_TIMEOUT_SEC,
+        result = retry_git_command(
+            lambda: run_command(
+                ["git", "clone", url, dest],
+                raise_on_failure=False,
+                timeout=CLONE_TIMEOUT_SEC,
+            ),
+            f"git clone {url}",
+            # git refuses to clone into a non-empty directory.
+            before_retry=lambda: shutil.rmtree(dest, ignore_errors=True),
         )
         if result is None:
             # run_command swallows the exception (a timeout, most often) and
@@ -469,9 +494,12 @@ def _commit_and_push(
     if commit_result is None or commit_result.returncode != 0:
         return None
 
-    push_result = run_command(
-        ["git", "push", "origin", branch_name],
-        cwd=autopatch_dir, raise_on_failure=False, timeout=60,
+    push_result = retry_git_command(
+        lambda: run_command(
+            ["git", "push", "origin", branch_name],
+            cwd=autopatch_dir, raise_on_failure=False, timeout=60,
+        ),
+        f"git push origin {branch_name}",
     )
     if push_result is None or push_result.returncode != 0:
         return None
@@ -508,9 +536,12 @@ def _ensure_remote_branch(
         logger.error("Cannot create branch %s", target_branch)
         return False
 
-    push_result = run_command(
-        ["git", "push", "origin", target_branch],
-        cwd=autopatch_dir, raise_on_failure=False, timeout=60,
+    push_result = retry_git_command(
+        lambda: run_command(
+            ["git", "push", "origin", target_branch],
+            cwd=autopatch_dir, raise_on_failure=False, timeout=60,
+        ),
+        f"git push origin {target_branch}",
     )
     if push_result is None or push_result.returncode != 0:
         logger.error("Cannot push branch %s", target_branch)
@@ -631,7 +662,12 @@ def _create_pull_request(
     }
 
     try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=30)
+        # Retries a POST only when Gitea surely did not act on it; see
+        # tools.retry.gitea_session.
+        with gitea_session(post=True) as session:
+            resp = session.post(
+                url, json=payload, headers=headers, timeout=GITEA_TIMEOUT,
+            )
         if resp.status_code == 201:
             pr_url = resp.json().get("html_url", "")
             logger.info("Created PR: %s", pr_url)
