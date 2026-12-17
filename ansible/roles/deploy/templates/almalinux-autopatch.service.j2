@@ -13,6 +13,8 @@ Environment="AGENT_DRY_RUN={{ deploy_agent_dry_run | lower }}"
 Environment="AGENT_IMAGE={{ deploy_agent_image }}"
 Environment="AGENT_AUTH_VOLUME={{ deploy_agent_auth_volume }}"
 Environment="AGENT_TIMEOUT={{ deploy_agent_timeout }}"
+Environment="AGENT_AUTO_DEPRECATE={{ deploy_agent_auto_deprecate | lower }}"
+Environment="AGENT_DEPRECATE_MIN_CONFIDENCE={{ deploy_agent_deprecate_min_confidence }}"
 Environment="GITEA_TOKEN={{ gitea_token }}"
 # CLAUDE_CODE_OAUTH_TOKEN for the agent container. Loaded from a 0600 file so it
 # stays out of the unit and out of `systemctl cat`; the leading "-" keeps the

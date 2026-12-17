@@ -95,10 +95,16 @@ branch (a10-beta) — whichever was available and most likely to have the fix.
   {
     "success": false,
     "deprecate": true,
+    "confidence": 0.95,
     "summary": "Upstream 153.5.0 ESR ships both AlmaLinux changes itself; only the release suffix and changelog would remain",
     "analysis": "- The wasi-sdk workaround the `replace` action tuned is gone upstream\n- Upstream added `BuildRequires: gcc-toolset-%{gts_version}-gcc-c++` itself"
   }
   ```
-  No PR is opened. The orchestrator posts the proposal to rename `$CONFIG_BRANCH` to
-  `$CONFIG_BRANCH-deprecated` to Slack, so `summary` must say why on its own.
+  No PR is opened. When `confidence` is high enough, the orchestrator renames
+  `$CONFIG_BRANCH` to `$CONFIG_BRANCH-deprecated` itself; otherwise it posts the rename as
+  a proposal to Slack. Either way `summary` is the reason shown in Slack, so it must say
+  why on its own.
+- `confidence` (a number from 0 to 1) is required with `"deprecate": true`. It is your
+  certainty that the config can be retired, and it decides whether the branch is renamed
+  without a human. Rate it as described in the `fix-patterns` skill.
 - If $DRY_RUN == "true": analyze and write the result, but do NOT modify config.yaml.

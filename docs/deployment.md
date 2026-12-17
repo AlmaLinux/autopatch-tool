@@ -107,7 +107,9 @@ Endpoints (both require the `X-Gitea-Signature` HMAC header, verified against
 | `AGENT_TOKEN_FILE` | agent | Where to read that token from when it is not in the environment (default `/etc/sysconfig/almalinux-autopatch-claude`). |
 | `AGENT_TIMEOUT` | agent | Container timeout in seconds (default 600). |
 | `AGENT_LOG_PATH` | agent | Log directory (default `/var/log/autopatch`). |
-| `GITEA_TOKEN` | agent | Token used to open the fix PR via the Gitea API. |
+| `AGENT_AUTO_DEPRECATE` | agent | `false` turns off the automatic rename of a config branch the agent wants deprecated; Slack then gets only the proposal (default `true`). |
+| `AGENT_DEPRECATE_MIN_CONFIDENCE` | agent | Lowest agent `confidence` (0 to 1) for that automatic rename (default `0.9`). |
+| `GITEA_TOKEN` | agent | Token used to open the fix PR and to rename a deprecated config branch via the Gitea API. |
 
 Credentials read from files: immudb/CAS at `~/.cas/credentials`; Slack token at
 `~/.almalinux-debranding-slack/token`; Claude Code token at

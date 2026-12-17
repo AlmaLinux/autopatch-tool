@@ -127,20 +127,57 @@ def agent_deprecate_message(
     config_branch: str,
     summary: str,
     dry_run: bool = False,
+    not_renamed_reason: str | None = None,
 ):
     """Propose retiring a config that has nothing left to patch.
 
-    A branch rename cannot travel in a PR, so the proposal goes to Slack only
-    and a maintainer does the rename.
+    Sent when the orchestrator did not rename the branch itself (see
+    agent_orchestrator._auto_deprecate); ``not_renamed_reason`` says why, so a
+    maintainer knows what to check before doing the rename by hand.
     """
     prefix = "[dry-run] " if dry_run else ""
+    reason = (
+        f"Not renamed automatically: {not_renamed_reason}\n"
+        if not_renamed_reason else ""
+    )
     message = (
         f"{prefix}Agent proposes deprecating the autopatch config of `{package}` "
         f"(webhook branch `{branch}`): rename `{config_branch}` to "
         f"`{config_branch}-deprecated`.\n"
         f"Why: {summary}\n"
+        f"{reason}"
         f"No PR was opened. Once the branch is renamed, autopatch-tool stops "
         f"patching `{package}` on `{config_branch}`. "
+        f"Branches: https://git.almalinux.org/autopatch/{package}/branches"
+    )
+    client.chat_postMessage(
+        channel=CHAT_NAME,
+        text=message
+    )
+
+
+def agent_deprecated_message(
+    package: str,
+    branch: str,
+    config_branch: str,
+    summary: str,
+    confidence: float | None = None,
+):
+    """Report a config branch the orchestrator renamed to ``-deprecated``.
+
+    Gitea fires no webhook for a rename, so nothing re-runs: the message says
+    so, and how to undo the rename.
+    """
+    confidence_text = (
+        f" (agent confidence {confidence:.2f})" if confidence is not None else ""
+    )
+    message = (
+        f"Agent deprecated the autopatch config of `{package}`: renamed "
+        f"`{config_branch}` to `{config_branch}-deprecated`{confidence_text}.\n"
+        f"Why: {summary}\n"
+        f"autopatch-tool no longer patches `{package}` on `{config_branch}`. "
+        f"The rename triggers no webhook, so the `{branch}` import that failed "
+        f"is not debranded again. To undo, rename the branch back. "
         f"Branches: https://git.almalinux.org/autopatch/{package}/branches"
     )
     client.chat_postMessage(

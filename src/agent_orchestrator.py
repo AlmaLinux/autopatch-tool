@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 import requests
 
@@ -68,6 +69,7 @@ try:
         resolve_config_branch,
         strip_beta,
         get_sibling_branches,
+        is_config_branch,
         AGENT_FIX_BRANCH_PREFIX,
     )
     import autopatch.tools.slack as tools_slack
@@ -100,12 +102,14 @@ except ImportError:
             resolve_config_branch,
             strip_beta,
             get_sibling_branches,
+            is_config_branch,
             AGENT_FIX_BRANCH_PREFIX,
         )
     except ImportError:
         resolve_config_branch = None
         strip_beta = None
         get_sibling_branches = None
+        is_config_branch = None
         AGENT_FIX_BRANCH_PREFIX = "agent-fix/"
     try:
         import tools.slack as tools_slack
@@ -681,6 +685,242 @@ def _create_pull_request(
     return None
 
 
+# Automatic deprecation of a config branch with nothing left to patch.
+#
+# When the agent returns ``"deprecate": true``, the orchestrator renames the
+# config branch (a10s -> a10s-deprecated) itself through the Gitea API, instead
+# of only proposing the rename in Slack. find_config_branch() then no longer
+# finds a config for the webhook branch, so later imports are left unpatched.
+# A rename is easy to undo (rename it back), and Gitea fires no webhook for it,
+# so nothing is debranded or rebuilt as a side effect, either way.
+#
+# The rename only happens when every guard in _auto_deprecate_blocker() and
+# _rename_config_branch() passes; otherwise the Slack proposal is sent as
+# before, with the reason the branch was not renamed.
+AUTO_DEPRECATE_ENV = "AGENT_AUTO_DEPRECATE"
+DEPRECATE_MIN_CONFIDENCE_ENV = "AGENT_DEPRECATE_MIN_CONFIDENCE"
+DEFAULT_DEPRECATE_MIN_CONFIDENCE = 0.9
+DEPRECATED_SUFFIX = "-deprecated"
+
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def auto_deprecate_enabled() -> bool:
+    """True unless AGENT_AUTO_DEPRECATE is set to a false value.
+
+    On by default: the confidence threshold is the real gate, and an agent
+    that reports no confidence never renames anything.
+    """
+    value = os.environ.get(AUTO_DEPRECATE_ENV, "true").strip().lower()
+    return value not in _FALSE_VALUES
+
+
+def deprecate_min_confidence() -> float:
+    """Lowest agent confidence that allows an automatic rename.
+
+    A value that is not a number in [0, 1] falls back to the default rather
+    than to 0, which would rename on any confidence at all.
+    """
+    raw = os.environ.get(DEPRECATE_MIN_CONFIDENCE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_DEPRECATE_MIN_CONFIDENCE
+    try:
+        value = float(raw)
+    except ValueError:
+        value = -1.0
+    if not 0.0 <= value <= 1.0:
+        logger.warning(
+            "Ignoring %s=%r: not a number between 0 and 1, using %s",
+            DEPRECATE_MIN_CONFIDENCE_ENV, raw, DEFAULT_DEPRECATE_MIN_CONFIDENCE,
+        )
+        return DEFAULT_DEPRECATE_MIN_CONFIDENCE
+    return value
+
+
+def parse_confidence(value) -> float | None:
+    """The agent's ``confidence`` as a float in [0, 1], or None if unusable."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return None
+    if not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    if not 0.0 <= value <= 1.0:
+        return None
+    return value
+
+
+def _auto_deprecate_blocker(
+    result_data: dict,
+    config_branch: str,
+    pr_target_branch: str,
+) -> str | None:
+    """Why the config branch must not be renamed automatically, or None.
+
+    Checks only what is known locally; the Gitea-side checks are in
+    _rename_config_branch().
+    """
+    if not auto_deprecate_enabled():
+        return f"automatic deprecation is disabled ({AUTO_DEPRECATE_ENV})"
+
+    # Only the config branch this webhook maps to. When a9-beta is missing,
+    # the run falls back to a9, which also serves c9: the agent judged the
+    # c9-beta import only, so retiring a9 could drop patches c9 still needs.
+    if config_branch != pr_target_branch:
+        return (
+            f"`{config_branch}` is the fallback config for `{pr_target_branch}` "
+            f"and also serves other branches"
+        )
+    if is_config_branch is None or not is_config_branch(config_branch):
+        return f"`{config_branch}` is not an autopatch config branch name"
+
+    confidence = parse_confidence(result_data.get("confidence"))
+    if confidence is None:
+        return "the agent reported no confidence"
+    threshold = deprecate_min_confidence()
+    if confidence < threshold:
+        return (
+            f"agent confidence {confidence:.2f} is below the "
+            f"{threshold:.2f} threshold"
+        )
+    return None
+
+
+def _local_branch_sha(
+    work_dir: str, package: str, config_branch: str,
+) -> str | None:
+    """Commit of config_branch as cloned, i.e. the config the agent judged."""
+    autopatch_dir = os.path.join(work_dir, "autopatch", package)
+    result = run_command(
+        ["git", "rev-parse", f"refs/remotes/origin/{config_branch}"],
+        cwd=autopatch_dir, raise_on_failure=False,
+    )
+    if result is None or result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
+def _gitea_error(resp: requests.Response) -> str:
+    """Short "HTTP <status>: <message>" text of a failed Gitea answer."""
+    detail = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            detail = str(body.get("message") or "")
+    except ValueError:
+        pass
+    if not detail:
+        detail = (resp.text or "").strip()
+    detail = detail[:300]
+    return f"HTTP {resp.status_code}: {detail}" if detail else f"HTTP {resp.status_code}"
+
+
+def _rename_config_branch(
+    package: str,
+    config_branch: str,
+    expected_sha: str | None,
+) -> str | None:
+    """Rename config_branch to its -deprecated name via the Gitea API.
+
+    Returns None on success, or the reason the branch was not renamed. Refuses
+    when the -deprecated name is taken, and when the branch moved since it was
+    cloned (someone pushed a fix while the agent was deciding).
+    """
+    token = os.environ.get("GITEA_TOKEN")
+    if not token:
+        return "GITEA_TOKEN is not set"
+    if not expected_sha:
+        return f"could not read the cloned commit of `{config_branch}`"
+
+    new_name = f"{config_branch}{DEPRECATED_SUFFIX}"
+    base = f"{GITEA_API_BASE}/repos/autopatch/{quote(package, safe='')}/branches"
+    headers = {
+        "Authorization": f"token {token}",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        # GETs retry transient failures. The PATCH is not retried
+        # (urllib3 does not retry PATCH by default): after a timeout it may
+        # have been applied, and a retry would then fail with 404 anyway.
+        with gitea_session() as session:
+            resp = session.get(
+                f"{base}/{quote(config_branch, safe='')}",
+                headers=headers, timeout=GITEA_TIMEOUT,
+            )
+            if resp.status_code != 200:
+                return f"reading `{config_branch}` failed: {_gitea_error(resp)}"
+            body = resp.json()
+            commit = body.get("commit") if isinstance(body, dict) else None
+            remote_sha = commit.get("id") if isinstance(commit, dict) else None
+            if remote_sha != expected_sha:
+                return (
+                    f"`{config_branch}` changed since the agent analysed it "
+                    f"({str(expected_sha)[:12]} -> {str(remote_sha)[:12]})"
+                )
+
+            resp = session.get(
+                f"{base}/{quote(new_name, safe='')}",
+                headers=headers, timeout=GITEA_TIMEOUT,
+            )
+            if resp.status_code == 200:
+                return f"`{new_name}` already exists"
+            if resp.status_code != 404:
+                return f"checking `{new_name}` failed: {_gitea_error(resp)}"
+
+            resp = session.patch(
+                f"{base}/{quote(config_branch, safe='')}",
+                json={"name": new_name},
+                headers=headers, timeout=GITEA_TIMEOUT,
+            )
+            if resp.status_code not in (200, 204):
+                return f"rename failed: {_gitea_error(resp)}"
+    except (requests.RequestException, ValueError) as exc:
+        # ValueError: a 200 answer whose body is not JSON.
+        return f"Gitea request failed: {exc}"
+
+    logger.info(
+        "Renamed autopatch/%s branch %s to %s", package, config_branch, new_name,
+    )
+    return None
+
+
+def _auto_deprecate(
+    work_dir: str,
+    package: str,
+    config_branch: str,
+    pr_target_branch: str,
+    result_data: dict,
+    dry_run: bool,
+) -> tuple[bool, str | None]:
+    """Try to rename the config branch the agent wants deprecated.
+
+    Returns ``(renamed, reason)``: reason says why the branch was not renamed,
+    for the Slack proposal; it is None when renamed and on a dry run, where
+    the "[dry-run]" mark already says it.
+    """
+    if dry_run:
+        return False, None
+
+    blocker = _auto_deprecate_blocker(result_data, config_branch,
+                                      pr_target_branch)
+    if blocker is None:
+        expected_sha = _local_branch_sha(work_dir, package, config_branch)
+        blocker = _rename_config_branch(package, config_branch, expected_sha)
+    if blocker is None:
+        return True, None
+
+    logger.info(
+        "Not renaming %s of %s automatically: %s",
+        config_branch, package, blocker,
+    )
+    return False, blocker
+
+
 def _write_log(
     log_path: str,
     package: str,
@@ -691,8 +931,12 @@ def _write_log(
     dry_run: bool,
     start_ts: str,
     pr_url: str | None = None,
+    deprecated_branch: str | None = None,
 ) -> None:
-    """Append a JSONL log entry."""
+    """Append a JSONL log entry.
+
+    ``deprecated_branch`` is the new name of a config branch the run renamed.
+    """
     duration = 0
     if start_ts:
         try:
@@ -706,6 +950,8 @@ def _write_log(
         "branch": branch,
         "success": result_data.get("success", False),
         "deprecate": bool(result_data.get("deprecate")),
+        "confidence": parse_confidence(result_data.get("confidence")),
+        "deprecated_branch": deprecated_branch,
         "branch_name": branch_name,
         "pr_url": pr_url,
         "summary": result_data.get("summary", ""),
@@ -761,21 +1007,38 @@ def _send_deprecate_slack(
     config_branch: str,
     result_data: dict,
     dry_run: bool,
+    renamed: bool = False,
+    not_renamed_reason: str | None = None,
 ) -> None:
-    """Send the agent's proposal to rename *config_branch* to its
-    ``-deprecated`` name, replacing the generic agent-result message."""
+    """Report the deprecation of *config_branch*, replacing the generic
+    agent-result message.
+
+    With ``renamed`` the branch was already renamed to its ``-deprecated``
+    name; otherwise the message proposes the rename, with
+    ``not_renamed_reason`` saying why it was not done automatically."""
     if tools_slack is None:
         logger.warning("tools.slack not available, skipping notification")
         return
 
+    summary = result_data.get("summary", "unknown")
     try:
-        tools_slack.agent_deprecate_message(
-            package=package,
-            branch=branch,
-            config_branch=config_branch,
-            summary=result_data.get("summary", "unknown"),
-            dry_run=dry_run,
-        )
+        if renamed:
+            tools_slack.agent_deprecated_message(
+                package=package,
+                branch=branch,
+                config_branch=config_branch,
+                summary=summary,
+                confidence=parse_confidence(result_data.get("confidence")),
+            )
+        else:
+            tools_slack.agent_deprecate_message(
+                package=package,
+                branch=branch,
+                config_branch=config_branch,
+                summary=summary,
+                dry_run=dry_run,
+                not_renamed_reason=not_renamed_reason,
+            )
     except Exception as exc:
         logger.error("Slack notification failed: %s", exc)
 
@@ -940,14 +1203,23 @@ def run_pipeline(
         branch_name = None
         pr_url = None
         pr_blocked = None
+        deprecated_branch = None
+        deprecate_reason = None
         deprecate = bool(result_data.get("deprecate"))
         if deprecate:
             # Nothing is left to patch, and a PR cannot rename the config
-            # branch: nothing is pushed, a maintainer renames it from Slack.
+            # branch: nothing is pushed. The branch is renamed here when the
+            # guards allow it, otherwise a maintainer renames it from Slack.
             logger.info(
                 "Agent proposes deprecating %s on %s — no PR opened",
                 config_branch, package,
             )
+            renamed, deprecate_reason = _auto_deprecate(
+                work_dir, package, config_branch, pr_target_branch,
+                result_data, is_dry_run,
+            )
+            if renamed:
+                deprecated_branch = f"{config_branch}{DEPRECATED_SUFFIX}"
         elif result_data.get("success") and not is_dry_run:
             logger.info("Committing and pushing fix for %s/%s...", package, branch)
             branch_name = _commit_and_push(
@@ -1000,12 +1272,15 @@ def run_pipeline(
                         package, branch)
 
         _write_log(log_path, package, branch, result_data, error_context,
-                   branch_name, is_dry_run, start_ts, pr_url)
+                   branch_name, is_dry_run, start_ts, pr_url,
+                   deprecated_branch=deprecated_branch)
         if auth_failed:
             _send_auth_slack(auth_volume, image, package, branch)
         elif deprecate:
             _send_deprecate_slack(package, branch, config_branch, result_data,
-                                  is_dry_run)
+                                  is_dry_run,
+                                  renamed=deprecated_branch is not None,
+                                  not_renamed_reason=deprecate_reason)
         else:
             _send_slack(package, branch, result_data, branch_name, is_dry_run,
                         pr_target_branch, pr_url, pr_blocked=pr_blocked)

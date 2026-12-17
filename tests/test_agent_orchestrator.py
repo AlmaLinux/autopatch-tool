@@ -10,8 +10,13 @@ import pytest
 from freezegun import freeze_time
 
 from src.agent_orchestrator import (
+    AUTO_DEPRECATE_ENV,
+    DEFAULT_DEPRECATE_MIN_CONFIDENCE,
+    DEPRECATE_MIN_CONFIDENCE_ENV,
     OAUTH_TOKEN_ENV,
     _add_token_env,
+    _auto_deprecate,
+    _auto_deprecate_blocker,
     _checkout_branches,
     _checkout_reference_branch,
     _clone_repos,
@@ -19,14 +24,20 @@ from src.agent_orchestrator import (
     _create_pull_request,
     _ensure_remote_branch,
     _format_pr_body,
+    _local_branch_sha,
     _normalize_analysis,
+    _rename_config_branch,
     _run_container,
     _write_log,
     _send_auth_slack,
+    _send_deprecate_slack,
     _send_slack,
+    auto_deprecate_enabled,
     check_auth,
+    deprecate_min_confidence,
     is_auth_failure,
     oauth_token,
+    parse_confidence,
     run_pipeline,
     token_file_path,
 )
@@ -747,6 +758,319 @@ class TestCreatePullRequest:
         assert headers["Authorization"] == "token my-secret-token"
 
 
+class TestAutoDeprecateSettings:
+
+    def test_enabled_by_default(self, monkeypatch):
+        monkeypatch.delenv(AUTO_DEPRECATE_ENV, raising=False)
+        assert auto_deprecate_enabled() is True
+
+    @pytest.mark.parametrize("value", ["false", "False", "0", "no", "off", " OFF "])
+    def test_disabled_by_false_values(self, monkeypatch, value):
+        monkeypatch.setenv(AUTO_DEPRECATE_ENV, value)
+        assert auto_deprecate_enabled() is False
+
+    @pytest.mark.parametrize("value", ["true", "1", "yes", ""])
+    def test_enabled_by_other_values(self, monkeypatch, value):
+        monkeypatch.setenv(AUTO_DEPRECATE_ENV, value)
+        assert auto_deprecate_enabled() is True
+
+    def test_threshold_default(self, monkeypatch):
+        monkeypatch.delenv(DEPRECATE_MIN_CONFIDENCE_ENV, raising=False)
+        assert deprecate_min_confidence() == DEFAULT_DEPRECATE_MIN_CONFIDENCE == 0.9
+
+    def test_threshold_from_env(self, monkeypatch):
+        monkeypatch.setenv(DEPRECATE_MIN_CONFIDENCE_ENV, "0.75")
+        assert deprecate_min_confidence() == 0.75
+
+    @pytest.mark.parametrize("value", ["abc", "-0.1", "1.5", "nan"])
+    def test_invalid_threshold_falls_back_to_default(self, monkeypatch, value):
+        monkeypatch.setenv(DEPRECATE_MIN_CONFIDENCE_ENV, value)
+        assert deprecate_min_confidence() == DEFAULT_DEPRECATE_MIN_CONFIDENCE
+
+
+class TestParseConfidence:
+
+    @pytest.mark.parametrize("value, expected", [
+        (0.95, 0.95), (1, 1.0), (0, 0.0), ("0.9", 0.9), (" 1 ", 1.0),
+    ])
+    def test_valid(self, value, expected):
+        assert parse_confidence(value) == expected
+
+    @pytest.mark.parametrize("value", [
+        None, True, False, "high", "", 1.2, -0.5, 95, [0.9], {"v": 1},
+    ])
+    def test_invalid(self, value):
+        assert parse_confidence(value) is None
+
+
+class TestAutoDeprecateBlocker:
+
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch):
+        monkeypatch.delenv(AUTO_DEPRECATE_ENV, raising=False)
+        monkeypatch.delenv(DEPRECATE_MIN_CONFIDENCE_ENV, raising=False)
+
+    def test_confident_result_passes(self):
+        assert _auto_deprecate_blocker(
+            {"deprecate": True, "confidence": 0.95}, "a10s", "a10s") is None
+
+    def test_exactly_at_threshold_passes(self):
+        assert _auto_deprecate_blocker(
+            {"confidence": 0.9}, "a10s", "a10s") is None
+
+    def test_disabled(self, monkeypatch):
+        monkeypatch.setenv(AUTO_DEPRECATE_ENV, "false")
+        reason = _auto_deprecate_blocker({"confidence": 1.0}, "a10s", "a10s")
+        assert AUTO_DEPRECATE_ENV in reason
+
+    def test_beta_fallback_config_is_not_renamed(self):
+        """a9 is used for c9-beta only because a9-beta is missing; it also
+        serves c9, which the agent did not judge."""
+        reason = _auto_deprecate_blocker({"confidence": 1.0}, "a9", "a9-beta")
+        assert "fallback" in reason
+
+    @pytest.mark.parametrize("branch", ["agent-fix/a9-1", "c9", "a9-deprecated"])
+    def test_only_config_branch_names(self, branch):
+        reason = _auto_deprecate_blocker({"confidence": 1.0}, branch, branch)
+        assert "not an autopatch config branch" in reason
+
+    def test_missing_confidence(self):
+        reason = _auto_deprecate_blocker({"deprecate": True}, "a10s", "a10s")
+        assert reason == "the agent reported no confidence"
+
+    def test_below_threshold(self):
+        reason = _auto_deprecate_blocker({"confidence": 0.8}, "a10s", "a10s")
+        assert "0.80" in reason and "0.90" in reason
+
+    def test_custom_threshold(self, monkeypatch):
+        monkeypatch.setenv(DEPRECATE_MIN_CONFIDENCE_ENV, "0.7")
+        assert _auto_deprecate_blocker(
+            {"confidence": 0.8}, "a10s", "a10s") is None
+
+
+def _gitea(mocker, get_responses, patch_status=204, patch_body=None):
+    """Mock the retrying Gitea session: GETs answer in order, PATCH once."""
+    session = mocker.patch("src.agent_orchestrator.gitea_session").return_value
+    session.__enter__.return_value = session
+
+    gets = []
+    for status, body in get_responses:
+        resp = mocker.Mock(status_code=status, text=json.dumps(body or {}))
+        resp.json.return_value = body
+        gets.append(resp)
+    session.get.side_effect = gets
+
+    patch_resp = mocker.Mock(status_code=patch_status,
+                             text=json.dumps(patch_body or {}))
+    patch_resp.json.return_value = patch_body
+    session.patch.return_value = patch_resp
+    return session
+
+
+API = "https://git.almalinux.org/api/v1/repos/autopatch/mysql8.4/branches"
+
+
+class TestRenameConfigBranch:
+
+    @pytest.fixture(autouse=True)
+    def _token(self, monkeypatch):
+        monkeypatch.setenv("GITEA_TOKEN", "bot-token")
+
+    def test_renames_after_checks(self, mocker):
+        session = _gitea(mocker, [
+            (200, {"name": "a10s", "commit": {"id": "abc123"}}),
+            (404, {"message": "branch not found"}),
+        ])
+
+        assert _rename_config_branch("mysql8.4", "a10s", "abc123") is None
+
+        assert [c[0][0] for c in session.get.call_args_list] == [
+            f"{API}/a10s", f"{API}/a10s-deprecated",
+        ]
+        session.patch.assert_called_once()
+        assert session.patch.call_args[0][0] == f"{API}/a10s"
+        assert session.patch.call_args[1]["json"] == {"name": "a10s-deprecated"}
+        assert (session.patch.call_args[1]["headers"]["Authorization"]
+                == "token bot-token")
+
+    def test_uses_default_retry_policy(self, mocker):
+        """GETs retry; PATCH is not retried (no post=True policy)."""
+        _gitea(mocker, [(200, {"commit": {"id": "abc"}}), (404, {})])
+        _rename_config_branch("mysql8.4", "a10s", "abc")
+        from src.agent_orchestrator import gitea_session
+        gitea_session.assert_called_once_with()
+
+    def test_existing_deprecated_branch_blocks(self, mocker):
+        session = _gitea(mocker, [
+            (200, {"commit": {"id": "abc"}}),
+            (200, {"name": "a10s-deprecated"}),
+        ])
+        reason = _rename_config_branch("mysql8.4", "a10s", "abc")
+        assert reason == "`a10s-deprecated` already exists"
+        session.patch.assert_not_called()
+
+    def test_branch_moved_since_clone_blocks(self, mocker):
+        session = _gitea(mocker, [(200, {"commit": {"id": "def456"}})])
+        reason = _rename_config_branch("mysql8.4", "a10s", "abc123")
+        assert "changed since the agent analysed it" in reason
+        session.patch.assert_not_called()
+
+    def test_missing_branch(self, mocker):
+        session = _gitea(mocker, [(404, {"message": "branch does not exist"})])
+        reason = _rename_config_branch("mysql8.4", "a10s", "abc")
+        assert "HTTP 404: branch does not exist" in reason
+        session.patch.assert_not_called()
+
+    def test_unexpected_status_checking_new_name(self, mocker):
+        session = _gitea(mocker, [(200, {"commit": {"id": "abc"}}),
+                                  (500, {"message": "boom"})])
+        reason = _rename_config_branch("mysql8.4", "a10s", "abc")
+        assert "checking `a10s-deprecated` failed: HTTP 500: boom" == reason
+        session.patch.assert_not_called()
+
+    @pytest.mark.parametrize("status, message", [
+        (403, "user should be an owner or a collaborator with admin write"),
+        (404, "branch not found"),
+        (409, "branch already exists"),
+        (422, "branch is protected"),
+    ])
+    def test_api_error_is_reported(self, mocker, status, message):
+        _gitea(mocker, [(200, {"commit": {"id": "abc"}}), (404, {})],
+               patch_status=status, patch_body={"message": message})
+        reason = _rename_config_branch("mysql8.4", "a10s", "abc")
+        assert reason == f"rename failed: HTTP {status}: {message}"
+
+    def test_error_without_json_body(self, mocker):
+        session = _gitea(mocker, [(200, {"commit": {"id": "abc"}}), (404, {})],
+                         patch_status=502)
+        session.patch.return_value.json.side_effect = ValueError("no json")
+        session.patch.return_value.text = "Bad Gateway"
+        reason = _rename_config_branch("mysql8.4", "a10s", "abc")
+        assert reason == "rename failed: HTTP 502: Bad Gateway"
+
+    def test_network_error(self, mocker):
+        import requests as req
+        session = _gitea(mocker, [])
+        session.get.side_effect = req.ConnectionError("connection reset")
+        reason = _rename_config_branch("mysql8.4", "a10s", "abc")
+        assert reason.startswith("Gitea request failed:")
+
+    def test_non_json_branch_answer(self, mocker):
+        session = _gitea(mocker, [(200, None)])
+        session.get.side_effect = None
+        session.get.return_value.status_code = 200
+        session.get.return_value.json.side_effect = ValueError("not json")
+        reason = _rename_config_branch("mysql8.4", "a10s", "abc")
+        assert reason.startswith("Gitea request failed:")
+        session.patch.assert_not_called()
+
+    def test_branch_answer_without_commit(self, mocker):
+        session = _gitea(mocker, [(200, ["unexpected"])])
+        reason = _rename_config_branch("mysql8.4", "a10s", "abc")
+        assert "changed since the agent analysed it" in reason
+        session.patch.assert_not_called()
+
+    def test_no_token(self, mocker, monkeypatch):
+        monkeypatch.delenv("GITEA_TOKEN")
+        session = _gitea(mocker, [])
+        assert _rename_config_branch("mysql8.4", "a10s", "abc") == (
+            "GITEA_TOKEN is not set")
+        session.get.assert_not_called()
+
+    def test_no_cloned_commit(self, mocker):
+        session = _gitea(mocker, [])
+        reason = _rename_config_branch("mysql8.4", "a10s", None)
+        assert "cloned commit" in reason
+        session.get.assert_not_called()
+
+    def test_package_name_is_quoted(self, mocker):
+        session = _gitea(mocker, [(200, {"commit": {"id": "a"}}), (404, {})])
+        _rename_config_branch("libsigc++20", "a9", "a")
+        assert session.patch.call_args[0][0].endswith(
+            "/repos/autopatch/libsigc%2B%2B20/branches/a9")
+
+
+class TestLocalBranchSha:
+
+    def test_reads_the_remote_tracking_ref(self, mocker, tmp_path):
+        mock_run = mocker.patch("src.agent_orchestrator.run_command",
+                                return_value=subprocess.CompletedProcess(
+                                    [], 0, stdout="abc123\n", stderr=""))
+        assert _local_branch_sha(str(tmp_path), "mysql8.4", "a10s") == "abc123"
+        assert mock_run.call_args[0][0] == [
+            "git", "rev-parse", "refs/remotes/origin/a10s"]
+        assert mock_run.call_args[1]["cwd"] == str(
+            tmp_path / "autopatch" / "mysql8.4")
+
+    def test_none_on_failure(self, mocker, tmp_path):
+        mocker.patch("src.agent_orchestrator.run_command",
+                     return_value=_fail())
+        assert _local_branch_sha(str(tmp_path), "p", "a9") is None
+
+
+class TestAutoDeprecate:
+
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch):
+        monkeypatch.delenv(AUTO_DEPRECATE_ENV, raising=False)
+        monkeypatch.delenv(DEPRECATE_MIN_CONFIDENCE_ENV, raising=False)
+
+    def test_renames_when_allowed(self, mocker):
+        mocker.patch("src.agent_orchestrator._local_branch_sha",
+                     return_value="abc")
+        rename = mocker.patch("src.agent_orchestrator._rename_config_branch",
+                              return_value=None)
+        assert _auto_deprecate("/w", "mysql8.4", "a10s", "a10s",
+                               {"confidence": 0.95}, False) == (True, None)
+        rename.assert_called_once_with("mysql8.4", "a10s", "abc")
+
+    def test_blocked_locally_skips_gitea(self, mocker):
+        rename = mocker.patch("src.agent_orchestrator._rename_config_branch")
+        renamed, reason = _auto_deprecate("/w", "p", "a10s", "a10s",
+                                          {"confidence": 0.5}, False)
+        assert renamed is False and "below" in reason
+        rename.assert_not_called()
+
+    def test_gitea_refusal_is_returned(self, mocker):
+        mocker.patch("src.agent_orchestrator._local_branch_sha",
+                     return_value="abc")
+        mocker.patch("src.agent_orchestrator._rename_config_branch",
+                     return_value="`a10s-deprecated` already exists")
+        assert _auto_deprecate("/w", "p", "a10s", "a10s",
+                               {"confidence": 1}, False) == (
+            False, "`a10s-deprecated` already exists")
+
+    def test_dry_run(self, mocker):
+        rename = mocker.patch("src.agent_orchestrator._rename_config_branch")
+        assert _auto_deprecate("/w", "p", "a10s", "a10s",
+                               {"confidence": 1}, True) == (False, None)
+        rename.assert_not_called()
+
+
+class TestSendDeprecateSlack:
+
+    def test_renamed_sends_the_done_message(self, mocker):
+        slack = mocker.patch("src.agent_orchestrator.tools_slack")
+        _send_deprecate_slack("mysql8.4", "c10s", "a10s",
+                              {"summary": "why", "confidence": 0.95}, False,
+                              renamed=True)
+        slack.agent_deprecated_message.assert_called_once_with(
+            package="mysql8.4", branch="c10s", config_branch="a10s",
+            summary="why", confidence=0.95,
+        )
+        slack.agent_deprecate_message.assert_not_called()
+
+    def test_not_renamed_sends_the_proposal_with_reason(self, mocker):
+        slack = mocker.patch("src.agent_orchestrator.tools_slack")
+        _send_deprecate_slack("mysql8.4", "c10s", "a10s", {"summary": "why"},
+                              False, not_renamed_reason="HTTP 403")
+        slack.agent_deprecate_message.assert_called_once_with(
+            package="mysql8.4", branch="c10s", config_branch="a10s",
+            summary="why", dry_run=False, not_renamed_reason="HTTP 403",
+        )
+        slack.agent_deprecated_message.assert_not_called()
+
+
 class TestEnsureRemoteBranch:
 
     def test_noop_when_branches_match(self, mocker, tmp_path):
@@ -810,6 +1134,26 @@ class TestWriteLog:
         assert entry["branch_name"] == "agent-fix/c9-20260325-140000"
         assert entry["duration_sec"] == 300
         assert entry["dry_run"] is False
+
+    def test_records_confidence_and_deprecated_branch(self, tmp_path):
+        log_path = str(tmp_path / "agent_runs.jsonl")
+        _write_log(
+            log_path, "mysql8.4", "c10s",
+            {"success": False, "deprecate": True, "confidence": 0.95},
+            {}, None, False, "",
+            deprecated_branch="a10s-deprecated",
+        )
+        entry = json.loads(Path(log_path).read_text().strip())
+        assert entry["deprecate"] is True
+        assert entry["confidence"] == 0.95
+        assert entry["deprecated_branch"] == "a10s-deprecated"
+
+    def test_deprecated_branch_defaults_to_none(self, tmp_path):
+        log_path = str(tmp_path / "agent_runs.jsonl")
+        _write_log(log_path, "pkg", "c9", {"success": True}, {}, None, False, "")
+        entry = json.loads(Path(log_path).read_text().strip())
+        assert entry["deprecated_branch"] is None
+        assert entry["confidence"] is None
 
     @freeze_time("2026-03-25T14:05:00+00:00")
     def test_handles_missing_start_ts(self, tmp_path):
@@ -1008,10 +1352,14 @@ class TestRunPipeline:
         mock_push.assert_not_called()
         mock_pr.assert_not_called()
         mock_slack.assert_not_called()
+        # No confidence in the result: proposed, not renamed.
         mock_deprecate.assert_called_once_with(
             "firefox", "c9", "a9", result, False,
+            renamed=False,
+            not_renamed_reason="the agent reported no confidence",
         )
         assert mock_log.call_args[0][3]["deprecate"] is True
+        assert mock_log.call_args[1]["deprecated_branch"] is None
 
     def test_deprecate_wins_over_success(self, mocker, tmp_path):
         """Even with success set, a deprecation proposal pushes nothing."""
@@ -1037,6 +1385,97 @@ class TestRunPipeline:
 
         mock_push.assert_not_called()
         mock_deprecate.assert_called_once()
+
+    def _deprecate_pipeline(self, mocker, result):
+        mocker.patch("src.agent_orchestrator._clone_repos", return_value=True)
+        mocker.patch("src.agent_orchestrator._checkout_branches",
+                     return_value="a10s")
+        mocker.patch("src.agent_orchestrator._checkout_reference_branch",
+                     return_value=None)
+        mocker.patch("src.agent_orchestrator._run_container",
+                     side_effect=_fake_container(result))
+        mocker.patch("src.agent_orchestrator._local_branch_sha",
+                     return_value="abc123")
+        mocks = {
+            "push": mocker.patch("src.agent_orchestrator._commit_and_push"),
+            "pr": mocker.patch("src.agent_orchestrator._create_pull_request"),
+            "log": mocker.patch("src.agent_orchestrator._write_log"),
+            "slack": mocker.patch("src.agent_orchestrator._send_slack"),
+            "deprecate": mocker.patch(
+                "src.agent_orchestrator._send_deprecate_slack"),
+            "rename": mocker.patch(
+                "src.agent_orchestrator._rename_config_branch",
+                return_value=None),
+        }
+        return mocks
+
+    def test_confident_deprecation_renames_the_branch(
+            self, mocker, tmp_path, monkeypatch):
+        """mysql8.4 c10s: upstream ships riscv64 support, a10s is retired."""
+        monkeypatch.delenv(AUTO_DEPRECATE_ENV, raising=False)
+        monkeypatch.delenv(DEPRECATE_MIN_CONFIDENCE_ENV, raising=False)
+        result = {"success": False, "deprecate": True, "confidence": 0.95,
+                  "summary": "upstream added riscv64 support itself"}
+        m = self._deprecate_pipeline(mocker, result)
+
+        run_pipeline("mysql8.4", "c10s", {"error_type": "ReplaceActionError"},
+                     log_path=str(tmp_path / "agent_runs.jsonl"))
+
+        m["rename"].assert_called_once_with("mysql8.4", "a10s", "abc123")
+        m["push"].assert_not_called()
+        m["pr"].assert_not_called()
+        m["slack"].assert_not_called()
+        m["deprecate"].assert_called_once_with(
+            "mysql8.4", "c10s", "a10s", result, False,
+            renamed=True, not_renamed_reason=None,
+        )
+        assert m["log"].call_args[1]["deprecated_branch"] == "a10s-deprecated"
+
+    def test_failed_rename_falls_back_to_the_proposal(
+            self, mocker, tmp_path, monkeypatch):
+        monkeypatch.delenv(AUTO_DEPRECATE_ENV, raising=False)
+        result = {"success": False, "deprecate": True, "confidence": 0.95,
+                  "summary": "x"}
+        m = self._deprecate_pipeline(mocker, result)
+        m["rename"].return_value = "rename failed: HTTP 403: forbidden"
+
+        run_pipeline("mysql8.4", "c10s", {"error_type": "ReplaceActionError"},
+                     log_path=str(tmp_path / "agent_runs.jsonl"))
+
+        m["deprecate"].assert_called_once_with(
+            "mysql8.4", "c10s", "a10s", result, False,
+            renamed=False,
+            not_renamed_reason="rename failed: HTTP 403: forbidden",
+        )
+        assert m["log"].call_args[1]["deprecated_branch"] is None
+
+    def test_dry_run_never_renames(self, mocker, tmp_path, monkeypatch):
+        monkeypatch.delenv(AUTO_DEPRECATE_ENV, raising=False)
+        result = {"success": False, "deprecate": True, "confidence": 1.0,
+                  "summary": "x"}
+        m = self._deprecate_pipeline(mocker, result)
+
+        run_pipeline("mysql8.4", "c10s", {"error_type": "ReplaceActionError"},
+                     dry_run="true",
+                     log_path=str(tmp_path / "agent_runs.jsonl"))
+
+        m["rename"].assert_not_called()
+        m["deprecate"].assert_called_once_with(
+            "mysql8.4", "c10s", "a10s", result, True,
+            renamed=False, not_renamed_reason=None,
+        )
+
+    def test_success_without_deprecate_never_renames(
+            self, mocker, tmp_path, monkeypatch):
+        result = {"success": True, "confidence": 1.0, "summary": "fixed"}
+        m = self._deprecate_pipeline(mocker, result)
+        m["push"].return_value = None
+
+        run_pipeline("mysql8.4", "c10s", {"error_type": "ReplaceActionError"},
+                     log_path=str(tmp_path / "agent_runs.jsonl"))
+
+        m["rename"].assert_not_called()
+        m["deprecate"].assert_not_called()
 
     def test_clone_failure_logs_and_returns(self, mocker, tmp_path):
         mocker.patch("src.agent_orchestrator._clone_repos", return_value=False)

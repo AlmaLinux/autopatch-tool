@@ -80,6 +80,50 @@ class TestAgentDeprecateMessage:
         assert mock_post.call_args[1]["text"].startswith("[dry-run] ")
 
 
+    def test_reason_for_not_renaming_is_shown(self, mocker):
+        mock_post = _capture(mocker)
+
+        slack.agent_deprecate_message(
+            "mysql8.4", "c10s", "a10s", summary="x",
+            not_renamed_reason="rename failed: HTTP 403: forbidden",
+        )
+
+        text = mock_post.call_args[1]["text"]
+        assert "rename `a10s` to `a10s-deprecated`" in text
+        assert "Not renamed automatically: rename failed: HTTP 403: forbidden" in text
+
+    def test_no_reason_line_without_reason(self, mocker):
+        mock_post = _capture(mocker)
+        slack.agent_deprecate_message("firefox", "c9", "a9", summary="x")
+        assert "Not renamed automatically" not in mock_post.call_args[1]["text"]
+
+
+class TestAgentDeprecatedMessage:
+
+    def test_reports_the_rename(self, mocker):
+        mock_post = _capture(mocker)
+
+        slack.agent_deprecated_message(
+            "mysql8.4", "c10s", "a10s",
+            summary="upstream added riscv64 support itself", confidence=0.95,
+        )
+
+        text = mock_post.call_args[1]["text"]
+        assert text.startswith(
+            "Agent deprecated the autopatch config of `mysql8.4`: renamed "
+            "`a10s` to `a10s-deprecated`")
+        assert "(agent confidence 0.95)" in text
+        assert "Why: upstream added riscv64 support itself" in text
+        assert "triggers no webhook" in text
+        assert "https://git.almalinux.org/autopatch/mysql8.4/branches" in text
+        assert "proposes" not in text
+
+    def test_without_confidence(self, mocker):
+        mock_post = _capture(mocker)
+        slack.agent_deprecated_message("p", "c9", "a9", summary="x")
+        assert "confidence" not in mock_post.call_args[1]["text"]
+
+
 class TestAgentAuthFailedMessage:
     """The alert must name the remedy for the credential actually in use."""
 

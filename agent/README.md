@@ -92,7 +92,7 @@ Additional restrictions in `.claude/settings.json`:
 |------|-------------|
 | `src/agent_handler.py` | Flask entry point: builds the error context, launches the background process |
 | `src/agent_orchestrator.py` | Full pipeline: clone → container → push → log → Slack |
-| `src/tools/slack.py` | Slack client with the `agent_result_message()` and `agent_deprecate_message()` helpers |
+| `src/tools/slack.py` | Slack client with the `agent_result_message()`, `agent_deprecate_message()` and `agent_deprecated_message()` helpers |
 
 ## Data flows
 
@@ -144,14 +144,35 @@ proposes retiring the config instead of fixing it:
 {
   "success": false,
   "deprecate": true,
+  "confidence": 0.95,
   "summary": "Upstream 153.5.0 ESR ships both AlmaLinux changes itself"
 }
 ```
 
-The orchestrator pushes nothing and opens no PR. Instead, it posts
-`agent_deprecate_message()` to Slack: a proposal to rename the config branch
-(`a9` → `a9-deprecated`) with the agent's `summary`. A maintainer does the
-rename. `deprecate` wins over `success`.
+The orchestrator pushes nothing and opens no PR. `deprecate` wins over
+`success`. It renames the config branch (`a9` → `a9-deprecated`) through the
+Gitea API with `GITEA_TOKEN` and posts `agent_deprecated_message()` ("Agent
+deprecated the autopatch config of …") when all of these hold:
+
+- `AGENT_AUTO_DEPRECATE` is not `false` (it is on by default) and the run is
+  not a dry run;
+- `confidence` is a number at or above `AGENT_DEPRECATE_MIN_CONFIDENCE` (0.9
+  by default). A result without `confidence` is never renamed;
+- the config branch is exactly the one the webhook branch maps to (`c10s` →
+  `a10s`). The stable fallback used for a missing beta config (`a9` for
+  `c9-beta`) also serves `c9`, so it is never renamed;
+- on Gitea, the branch still points to the commit the agent analysed, and
+  `<branch>-deprecated` does not exist yet.
+
+Otherwise it posts `agent_deprecate_message()`: the rename proposal, as
+before, with a "Not renamed automatically: …" line that gives the reason,
+including the Gitea error (403, 404, 422, …) when the rename was refused. A
+maintainer then does the rename.
+
+Gitea fires no webhook for a branch rename, so the rename starts nothing: the
+import that failed is not debranded again, and the next imports find no
+config branch and are left unpatched. To undo the deprecation, rename the
+branch back.
 
 ### Branch (created by the host)
 
@@ -173,6 +194,8 @@ Every run is recorded in `/var/log/autopatch/agent_runs.jsonl`:
   "branch": "c9",
   "success": true,
   "deprecate": false,
+  "confidence": null,
+  "deprecated_branch": null,
   "branch_name": "agent-fix/c9-20260325-143000",
   "summary": "Updated find string...",
   "duration_sec": 180,

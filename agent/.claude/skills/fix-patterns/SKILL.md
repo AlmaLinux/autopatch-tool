@@ -144,10 +144,19 @@ unmodified upstream build. AlmaLinux retires such a config by renaming its branc
 is built from the upstream import as is.
 
 A PR cannot rename a branch, so do not deliver a stripped-down config. Propose the
-deprecation instead: write `"success": false, "deprecate": true` (see the
-`autopatch-fixer` result format). The orchestrator then opens no PR and posts the rename
-proposal to Slack, and a maintainer does the rename. Anything you changed in
-`config.yaml` is not committed.
+deprecation instead: write `"success": false, "deprecate": true` with a `confidence`
+(see the `autopatch-fixer` result format). The orchestrator then opens no PR. With a
+`confidence` at or above its threshold (0.9 by default) it renames the branch itself,
+and no human reviews the decision first; below it, it posts the rename proposal to
+Slack and a maintainer decides. Anything you changed in `config.yaml` is not committed.
+
+Rate `confidence` honestly, because a high value retires the config without review:
+- **0.9-1.0**: for every action, you found in the new upstream spec the exact line or
+  construct that now does its job, and you checked the conditions below one by one.
+- **0.6-0.9**: the evidence is strong, but for at least one action you inferred rather
+  than saw that upstream covers it (for example, the effect depends on a macro you could
+  not evaluate, or upstream does the same thing in a different way).
+- **below 0.6**: do not propose deprecation. Fix the config, or report a failure.
 
 Propose it only when all of the following hold:
 - you have shown, for **every** action other than `modify_release` and
