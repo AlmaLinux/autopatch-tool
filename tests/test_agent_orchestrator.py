@@ -1569,6 +1569,133 @@ class TestRunPipeline:
         assert len(work_dirs) >= 1
 
 
+class TestDeprecationEndToEnd:
+    """run_pipeline from agent_result.json to Gitea, Slack and the JSONL log.
+
+    Only the boundaries are mocked: clone/checkout and the container, every
+    git command (run_command), the Gitea HTTP session and the Slack client.
+    The decision, the Gitea calls, the Slack text and the log are real.
+    Example: mysql8.4, webhook c10s, config a10s (2026-12-17).
+    """
+
+    SHA = "abc123"
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch):
+        monkeypatch.setenv("GITEA_TOKEN", "bot-token")
+        monkeypatch.delenv(AUTO_DEPRECATE_ENV, raising=False)
+        monkeypatch.delenv(DEPRECATE_MIN_CONFIDENCE_ENV, raising=False)
+
+    def _run(self, mocker, tmp_path, result, patch_status=204,
+             patch_body=None, dry_run="false"):
+        import src.agent_orchestrator as orch
+
+        mocker.patch("src.agent_orchestrator._clone_repos", return_value=True)
+        mocker.patch("src.agent_orchestrator._checkout_branches",
+                     return_value="a10s")
+        mocker.patch("src.agent_orchestrator._checkout_reference_branch",
+                     return_value=None)
+        mocker.patch("src.agent_orchestrator._run_container",
+                     side_effect=_fake_container(result))
+        # Every git command; rev-parse of origin/a10s answers SHA.
+        git = mocker.patch(
+            "src.agent_orchestrator.run_command",
+            return_value=subprocess.CompletedProcess(
+                [], 0, stdout=f"{self.SHA}\n", stderr=""),
+        )
+        session = _gitea(mocker, [
+            (200, {"name": "a10s", "commit": {"id": self.SHA}}),
+            (404, {"message": "branch does not exist"}),
+        ], patch_status=patch_status, patch_body=patch_body)
+        push = mocker.patch("src.agent_orchestrator._commit_and_push")
+        pr = mocker.patch("src.agent_orchestrator._create_pull_request")
+        post = mocker.patch.object(orch.tools_slack.client, "chat_postMessage")
+
+        log_path = tmp_path / "agent_runs.jsonl"
+        run_pipeline("mysql8.4", "c10s",
+                     {"error_type": "ReplaceActionError"},
+                     dry_run=dry_run, log_path=str(log_path))
+
+        # A deprecation never pushes a fix branch or opens a PR.
+        push.assert_not_called()
+        pr.assert_not_called()
+        session.post.assert_not_called()
+
+        assert post.call_count == 1
+        text = post.call_args[1]["text"]
+        entry = json.loads(log_path.read_text().strip())
+        return session, git, text, entry
+
+    def test_confident_deprecation_renames_and_reports(self, mocker, tmp_path):
+        session, git, text, entry = self._run(mocker, tmp_path, {
+            "success": False, "deprecate": True, "confidence": 0.95,
+            "summary": "upstream c10s 8.4.13.1-2 added riscv64 support itself",
+        })
+
+        git_cmds = [c[0][0] for c in git.call_args_list]
+        assert ["git", "rev-parse", "refs/remotes/origin/a10s"] in git_cmds
+        session.patch.assert_called_once()
+        assert session.patch.call_args[0][0] == f"{API}/a10s"
+        assert session.patch.call_args[1]["json"] == {"name": "a10s-deprecated"}
+
+        assert text.startswith(
+            "Agent deprecated the autopatch config of `mysql8.4`: renamed "
+            "`a10s` to `a10s-deprecated` (agent confidence 0.95).")
+        assert "Why: upstream c10s 8.4.13.1-2 added riscv64 support itself" in text
+        assert "https://git.almalinux.org/autopatch/mysql8.4/branches" in text
+
+        assert entry["deprecate"] is True
+        assert entry["confidence"] == 0.95
+        assert entry["deprecated_branch"] == "a10s-deprecated"
+        assert entry["pr_url"] is None and entry["branch_name"] is None
+
+    def test_low_confidence_only_proposes(self, mocker, tmp_path):
+        session, _git, text, entry = self._run(mocker, tmp_path, {
+            "success": False, "deprecate": True, "confidence": 0.7,
+            "summary": "x",
+        })
+
+        session.get.assert_not_called()
+        session.patch.assert_not_called()
+        assert text.startswith("Agent proposes deprecating the autopatch "
+                               "config of `mysql8.4`")
+        assert ("Not renamed automatically: agent confidence 0.70 is below "
+                "the 0.90 threshold") in text
+        assert entry["confidence"] == 0.7
+        assert entry["deprecated_branch"] is None
+
+    def test_rename_refused_by_gitea_proposes_with_the_error(
+            self, mocker, tmp_path):
+        session, _git, text, entry = self._run(
+            mocker, tmp_path,
+            {"success": False, "deprecate": True, "confidence": 0.95,
+             "summary": "x"},
+            patch_status=403,
+            patch_body={"message": "user should be an owner or a "
+                                   "collaborator with admin write"},
+        )
+
+        session.patch.assert_called_once()
+        assert text.startswith("Agent proposes deprecating")
+        assert ("Not renamed automatically: rename failed: HTTP 403: user "
+                "should be an owner or a collaborator with admin write") in text
+        assert entry["deprecated_branch"] is None
+
+    def test_disabled_by_env_only_proposes(self, mocker, tmp_path,
+                                           monkeypatch):
+        monkeypatch.setenv(AUTO_DEPRECATE_ENV, "false")
+        session, _git, text, entry = self._run(mocker, tmp_path, {
+            "success": False, "deprecate": True, "confidence": 0.99,
+            "summary": "x",
+        })
+
+        session.get.assert_not_called()
+        session.patch.assert_not_called()
+        assert ("Not renamed automatically: automatic deprecation is "
+                "disabled (AGENT_AUTO_DEPRECATE)") in text
+        assert entry["deprecated_branch"] is None
+
+
 # The exact line Claude Code prints when the stored session is dead.
 AUTH_401 = (
     'Failed to authenticate. API Error: 401 {"type":"error","error":'
